@@ -93,3 +93,20 @@ with tempfile.TemporaryDirectory() as d:
     assert "mail-example" in json.load(open(path, encoding="utf-8"))["mcpServers"]
 assert "server name" in im.test_login({**cfg, "imap_host": "nonexistent.invalid"}, "x")
 print("OK setup")
+
+# password prompt: Ctrl+V pastes from the clipboard instead of storing "\x16"
+def keys(seq):
+    it = iter(seq)
+    return lambda: next(it)
+out = []
+assert im.collect_password(keys("ab\x16\r"), out.append, lambda: "C$d e\r\n") == "abC$d e"
+assert "".join(out) == "**" + "*" * 5
+assert im.collect_password(keys("xy\bz\r"), lambda s: None, lambda: "") == "xz"
+assert im.collect_password(keys("\x00Ha\r"), lambda s: None, lambda: "") == "a"  # arrow key skipped
+try:
+    im.collect_password(keys("a\x03"), lambda s: None, lambda: "")
+    raise SystemExit("Ctrl+C did not interrupt the password prompt")
+except KeyboardInterrupt:
+    pass
+assert callable(im.read_password) and im.read_password.__code__.co_varnames[0] == "user"
+print("OK password prompt")

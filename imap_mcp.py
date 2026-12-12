@@ -673,6 +673,78 @@ def yes(prompt):
     return ask(prompt + " (Y/n)", "Y").lower().startswith(("y", "s"))
 
 
+def windows_clipboard_text():
+    """Text on the Windows clipboard, or "" if there is none."""
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def collect_password(getch, echo, clipboard):
+    """Read a password key by key. Ctrl+V pastes from the clipboard, each character echoes as *.
+
+    getpass on Windows stores Ctrl+V as a literal "\\x16" character, so a pasted
+    password never matched and the login failed with no visible reason.
+    """
+    chars = []
+    while True:
+        c = getch()
+        if c in ("\r", "\n", ""):
+            break
+        if c == "\x03":
+            raise KeyboardInterrupt
+        if c in ("\x00", "\xe0"):  # arrow or function key: skip its second code
+            getch()
+        elif c == "\b":
+            if chars:
+                chars.pop()
+                echo("\b \b")
+        elif c == "\x16":  # Ctrl+V
+            text = "".join(ch for ch in clipboard().strip("\r\n") if ch >= " ")
+            chars.extend(text)
+            echo("*" * len(text))
+        elif c >= " ":
+            chars.append(c)
+            echo("*")
+    return "".join(chars)
+
+
+def prompt_password(prompt):
+    """getpass, except on a Windows console, where pasting with Ctrl+V works."""
+    if os.name != "nt" or not sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    import msvcrt
+
+    def echo(s):
+        sys.stdout.write(s)
+        sys.stdout.flush()
+
+    echo(prompt)
+    try:
+        return collect_password(msvcrt.getwch, echo, windows_clipboard_text)
+    finally:
+        echo("\n")
+
+
 def setup():
     print("imap-email-mcp setup\n")
     user = ""
@@ -685,7 +757,7 @@ def setup():
            "smtp_port": int(os.environ.get("SMTP_PORT", 465))}
 
     for attempt in range(3):
-        password = getpass.getpass("Password (not shown while typing): ")
+        password = prompt_password("Password (shown as *, Ctrl+V to paste): ")
         print("Testing the connection...")
         err = test_login(cfg, password)
         if not err:
@@ -728,7 +800,7 @@ if __name__ == "__main__":
     if args[:1] == ["setup"]:
         setup()
     elif args[:1] == ["set-password"] and len(args) == 2:
-        write_password(args[1], getpass.getpass(f"Password for {args[1]} (not shown): "))
+        write_password(args[1], prompt_password(f"Password for {args[1]} (shown as *, Ctrl+V to paste): "))
         print(f"Saved in {STORE_NAME}.")
     elif args[:1] == ["check"]:
         sys.stdout.reconfigure(encoding="utf-8")  # Windows console is cp1252; subjects carry emoji

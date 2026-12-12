@@ -90,7 +90,7 @@ imap-email-mcp setup
 
 Email address: you@yourdomain.com
 Mail server [mail.yourdomain.com]:            <- press Enter to accept
-Password (not shown while typing):
+Password (shown as *, Ctrl+V to paste):
 Testing the connection...
   OK: reading (IMAP) and sending (SMTP) both work.
   Password saved in Windows Credential Manager.
