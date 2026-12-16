@@ -5,6 +5,7 @@ from email.policy import default as default_policy
 import imap_mcp as im
 
 assert im.imap_date("2026-11-04") == "04-Nov-2026"
+assert im.msg_time("Sun, 06 Dec 2026 15:14:49 +0100") == 1796566489 and im.msg_time("") == 0 and im.msg_time("basura") == 0
 assert im.quote('a "b" \\c') == '"a \\"b\\" \\\\c"'
 assert im.decode("=?utf-8?q?Caf=C3=A9?=") == "Café"
 assert im.html_to_text("<style>x{}</style><p>Hola&nbsp;<b>Diego</b></p><br>Adiós") == "Hola\xa0Diego\n\nAdiós"
