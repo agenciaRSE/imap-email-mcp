@@ -183,6 +183,7 @@ Talk to Claude normally. For example:
 - *"Find the invoice SiteGround sent me in October."*
 - *"Read the latest email from Lorenzo and draft a reply saying I'll call him tomorrow."*
 - *"Draft an email to ana@client.com with the summary of this conversation."*
+- *"Reply to Virginia and attach this screenshot."* / *"Send the PDF report to Marta."*
 - *"Move the email from Carlos out of Junk to the inbox."* / *"Mark the Porkbun emails as spam."*
 - *"Send it."* — Claude asks for your approval first (see [Security](#security)).
 
@@ -239,6 +240,7 @@ python imap_mcp.py set-password you@yourdomain.com
   - **Claude Desktop** asks before using a tool unless you choose "Always allow". Do not choose it for `send_email`.
   - **Claude Code**: do not add `send_email` to your allowed tools, so you approve every send.
   - **Drafts only** in Claude Code: add `"mcp__<server-name>__send_email"` to the `permissions.deny` list of your settings.
+- **Attachments are files from your computer.** The approval prompt lists their paths: check them before you approve a send, so nothing private goes out by mistake.
 - **TLS is always verified.** The server never connects without encryption.
 - **The password stays on your computer**, in the system's secure store. It is never written to Claude's config, logs or tool output.
 - **No telemetry.** The server only talks to your own mail server.
@@ -254,7 +256,7 @@ python imap_mcp.py set-password you@yourdomain.com
 | `list_folders` | Lists the mailbox folders. |
 | `search_emails` | Newest first: uid, from, subject, date, unread. Filters: `folder` (default `INBOX`; `*` searches every folder and says where each message is), `text` (full text, any language), `from_`, `since` (`YYYY-MM-DD`), `unseen_only`, `limit` (default 20, max 100). |
 | `read_email` | One message by `uid`: headers, plain-text body (HTML converted, cut at 20,000 characters), attachment list. Does not mark it as read. |
-| `create_draft` | Saves a draft in Drafts. Fields: `to`, `cc`, `subject`, `body`. With `reply_to_uid` (and `reply_folder`) it threads the reply and fills in `To` and `Re: subject`. |
+| `create_draft` | Saves a draft in Drafts. Fields: `to`, `cc`, `subject`, `body`, `attachments` (absolute paths of local files, 20 MB in all at most; the type comes from the extension). With `reply_to_uid` (and `reply_folder`) it threads the reply and fills in `To` and `Re: subject`. |
 | `send_email` | Sends through SMTP and saves a copy in Sent. Same fields as `create_draft`, but `to` is always required, so the approval prompt shows who gets the mail (a reply's `Reply-To` could point somewhere else). |
 
 | `move_email` | Moves a message (`uid`, `folder`) to `to_folder`, exactly as `list_folders` shows it. Returns its `new_uid` there. |
@@ -289,9 +291,9 @@ python imap_mcp.py                       run the MCP server (Claude starts it)
 
 ### Limits
 
-- Attachments are listed, not downloaded, and Claude cannot attach files yet.
+- Received attachments are listed, not downloaded. Claude can attach local files to the emails it writes (20 MB in all).
 - Composed emails are plain text.
-- No delete, move or "mark as read" tools, on purpose for now.
+- Nothing is deleted for good: Trash is as far as it goes, on purpose.
 
 ---
 

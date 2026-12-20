@@ -16,6 +16,7 @@ import getpass
 import html
 import imaplib
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -202,7 +203,30 @@ def msg_time(date_header):
         return 0
 
 
-def build_message(sender, to, subject, body, cc=None, reply_to_msg=None):
+MAX_ATTACH_BYTES = 20 * 1024 * 1024  # most servers reject a mail over ~25 MB once base64 adds a third
+
+
+def read_attachments(paths):
+    """[(filename, maintype, subtype, bytes)] for local files, checked before anything is sent."""
+    out, total = [], 0
+    for p in paths or []:
+        path = os.path.abspath(os.path.expanduser(str(p)))
+        if not os.path.isfile(path):
+            raise ValueError(f"Attachment not found (give the absolute path of a file): {p}")
+        total += os.path.getsize(path)
+        if total > MAX_ATTACH_BYTES:
+            raise ValueError(f"Attachments add up to more than {MAX_ATTACH_BYTES // 2**20} MB; "
+                             "send a link instead")
+        ctype, enc = mimetypes.guess_type(path)
+        if not ctype or enc:
+            ctype = "application/octet-stream"
+        main, sub = ctype.split("/", 1)
+        with open(path, "rb") as f:
+            out.append((os.path.basename(path), main, sub, f.read()))
+    return out
+
+
+def build_message(sender, to, subject, body, cc=None, reply_to_msg=None, attachments=None):
     msg = EmailMessage()
     msg["From"] = sender
     msg["To"] = to
@@ -217,7 +241,12 @@ def build_message(sender, to, subject, body, cc=None, reply_to_msg=None):
             msg["In-Reply-To"] = orig_id
             msg["References"] = ((reply_to_msg.get("References") or "") + " " + orig_id).strip()
     msg.set_content(body)
+    for name, main, sub, data in read_attachments(attachments):
+        msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
     return msg
+
+def attachment_names(msg):
+    return [a.get_filename() for a in msg.iter_attachments()]
 
 # ---------------------------------------------------------------- mailbox
 
@@ -370,7 +399,7 @@ class Mailbox:
             "attachments": attachments,
         }
 
-    def _compose(self, m, to, subject, body, cc, reply_to_uid, reply_folder):
+    def _compose(self, m, to, subject, body, cc, reply_to_uid, reply_folder, attachments=None):
         orig = None
         if reply_to_uid:
             orig = self.fetch_original(m, reply_folder, reply_to_uid)
@@ -381,28 +410,33 @@ class Mailbox:
                 to = orig.get("Reply-To") or orig.get("From")
         if not to:
             raise ValueError("'to' is required (or give reply_to_uid)")
-        return build_message(self.cfg["user"], to, subject or "", body, cc, orig)
+        return build_message(self.cfg["user"], to, subject or "", body, cc, orig, attachments)
 
-    def draft(self, to=None, subject=None, body="", cc=None, reply_to_uid=None, reply_folder="INBOX"):
+    def draft(self, to=None, subject=None, body="", cc=None, reply_to_uid=None, reply_folder="INBOX",
+              attachments=None):
+        read_attachments(attachments)  # fail before connecting
         m = self.imap()
         try:
-            msg = self._compose(m, to, subject, body, cc, reply_to_uid, reply_folder)
+            msg = self._compose(m, to, subject, body, cc, reply_to_uid, reply_folder, attachments)
             folder = self.special(m, "Drafts")
             typ, data = m.append(quote(folder), "(\\Draft \\Seen)", None, msg.as_bytes())
             if typ != "OK":
                 raise RuntimeError(f"APPEND to {folder} failed: {data}")
-            return {"saved_in": folder, "to": msg["To"], "subject": msg["Subject"]}
+            return {"saved_in": folder, "to": msg["To"], "subject": msg["Subject"],
+                    "attachments": attachment_names(msg)}
         finally:
             m.logout()
 
-    def send(self, to=None, subject=None, body="", cc=None, reply_to_uid=None, reply_folder="INBOX"):
+    def send(self, to=None, subject=None, body="", cc=None, reply_to_uid=None, reply_folder="INBOX",
+             attachments=None):
         if not to:
             # the approval prompt must show who gets the mail: a Reply-To header could point elsewhere
             raise ValueError("send_email needs an explicit 'to' (create_draft can fill it from the original)")
+        read_attachments(attachments)  # fail before connecting
         c = self.cfg
         m = self.imap()
         try:
-            msg = self._compose(m, to, subject, body, cc, reply_to_uid, reply_folder)
+            msg = self._compose(m, to, subject, body, cc, reply_to_uid, reply_folder, attachments)
             with smtplib.SMTP_SSL(c["smtp_host"], c["smtp_port"],
                                   context=ssl.create_default_context(), timeout=30) as s:
                 s.login(c["user"], read_password(c["user"]))
@@ -411,7 +445,7 @@ class Mailbox:
             # copy to Sent so it shows in Outlook; the mail is already out if this fails
             typ, _ = m.append(quote(sent), "(\\Seen)", None, msg.as_bytes())
             return {"sent": True, "to": msg["To"], "subject": msg["Subject"],
-                    "copied_to": sent if typ == "OK" else None}
+                    "attachments": attachment_names(msg), "copied_to": sent if typ == "OK" else None}
         finally:
             m.logout()
 
@@ -487,6 +521,9 @@ COMPOSE = {
     "body": {**S, "description": "Plain-text body."},
     "reply_to_uid": {"type": "integer", "description": "UID of the message being answered (threads the reply)."},
     "reply_folder": {**S, "description": "Folder of reply_to_uid. Default INBOX."},
+    "attachments": {"type": "array", "items": S,
+                    "description": "Absolute paths of local files to attach (images, PDFs...). "
+                                   "20 MB in all at most."},
 }
 TOOLS = [
     {"name": "list_folders", "description": "List the mailbox folders.",
@@ -574,7 +611,7 @@ def handle(box, req):
     if method == "initialize":
         result = {"protocolVersion": req.get("params", {}).get("protocolVersion", "2025-06-18"),
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "imap-email-mcp", "version": "0.4.0"}}
+                  "serverInfo": {"name": "imap-email-mcp", "version": "0.5.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

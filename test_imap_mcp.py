@@ -19,6 +19,34 @@ assert msg["References"] == "<0@x.com> <1@x.com>"
 assert msg["Message-ID"].endswith("@example.com>")
 assert "ñ" in msg.get_content()
 
+# attachments: type from the extension, checked before anything is sent
+import os, tempfile
+tmp = tempfile.mkdtemp()
+png = os.path.join(tmp, "captura.png"); open(png, "wb").write(b"\x89PNG fake")
+pdf = os.path.join(tmp, "Factura 1.pdf"); open(pdf, "wb").write(b"%PDF-1.4")
+msg = im.build_message("you@example.com", "a@x.com", "Hola", "Te adjunto", attachments=[png, pdf])
+parts = list(msg.iter_attachments())
+assert [p.get_filename() for p in parts] == ["captura.png", "Factura 1.pdf"]
+assert [p.get_content_type() for p in parts] == ["image/png", "application/pdf"]
+assert parts[0].get_content() == b"\x89PNG fake" and msg.get_body(("plain",)).get_content().strip() == "Te adjunto"
+assert im.attachment_names(msg) == ["captura.png", "Factura 1.pdf"]
+for bad in ([os.path.join(tmp, "no.png")], [tmp]):
+    try:
+        im.read_attachments(bad)
+        raise SystemExit("missing attachment accepted")
+    except ValueError:
+        pass
+old = im.MAX_ATTACH_BYTES; im.MAX_ATTACH_BYTES = 12
+try:
+    im.read_attachments([png, pdf])
+    raise SystemExit("oversized attachments accepted")
+except ValueError:
+    pass
+finally:
+    im.MAX_ATTACH_BYTES = old
+assert im.read_attachments(None) == []
+print("OK attachments")
+
 # protocol
 box = None
 r = im.handle(box, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
