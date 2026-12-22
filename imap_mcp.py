@@ -1,14 +1,19 @@
 """imap-email-mcp: MCP server (stdio) for one IMAP/SMTP mailbox: read, search, draft and send.
 
 Standard library only. Config via environment variables:
-  MAIL_USER   account address, e.g. you@example.com   (required)
-  IMAP_HOST   default mail.<domain of MAIL_USER>
-  SMTP_HOST   default IMAP_HOST
-  IMAP_PORT   default 993 (implicit TLS)
-  SMTP_PORT   default 465 (implicit TLS)
+  MAIL_USER         account address, e.g. you@example.com   (required)
+  IMAP_HOST         default mail.<domain of MAIL_USER>
+  SMTP_HOST         default IMAP_HOST
+  IMAP_PORT         default 993 (implicit TLS; 143/1143 default to STARTTLS)
+  SMTP_PORT         default 465 (implicit TLS; 587/1025 default to STARTTLS)
+  IMAP_TLS          ssl | starttls (default depends on IMAP_PORT)
+  SMTP_TLS          ssl | starttls (default depends on SMTP_PORT)
+  TLS_CA_CERT       path to a custom CA / self-signed PEM cert (e.g. Proton Mail Bridge)
+  SKIP_SENT_APPEND  1 to skip copying sent mail to Sent (Proton Bridge does it itself)
 
 Setup (tests the login, stores the password securely, adds it to Claude):
   python imap_mcp.py setup
+  python imap_mcp.py setup --proton
 """
 import email
 import email.utils
@@ -118,18 +123,81 @@ def write_password(user, password):
 
 # ---------------------------------------------------------------- config
 
+PROTON_DOMAINS = ("proton.me", "protonmail.com", "protonmail.ch", "pm.me")
+
+
+def _tls_mode(raw, port, starttls_ports):
+    mode = (raw or ("starttls" if port in starttls_ports else "ssl")).strip().lower()
+    if mode not in ("ssl", "starttls"):
+        raise ValueError(f"Unsupported TLS mode {raw!r} (use 'ssl' or 'starttls')")
+    return mode
+
+
+def _env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def ssl_context(cfg):
+    ca_cert = cfg.get("ca_cert")
+    if ca_cert:
+        path = os.path.abspath(os.path.expanduser(str(ca_cert)))
+        if not os.path.isfile(path):
+            raise ValueError(f"TLS_CA_CERT not found: {ca_cert}")
+        return ssl.create_default_context(cafile=path)
+    return ssl.create_default_context()
+
+
+def open_imap(cfg, timeout=30):
+    ctx = ssl_context(cfg)
+    if cfg.get("imap_tls", "ssl") == "starttls":
+        m = imaplib.IMAP4(cfg["imap_host"], cfg["imap_port"], timeout=timeout)
+        try:
+            m.starttls(ssl_context=ctx)
+        except Exception:
+            try:
+                m.shutdown()
+            except Exception:
+                pass
+            raise
+        return m
+    return imaplib.IMAP4_SSL(cfg["imap_host"], cfg["imap_port"], ssl_context=ctx, timeout=timeout)
+
+
+def open_smtp(cfg, timeout=30):
+    ctx = ssl_context(cfg)
+    if cfg.get("smtp_tls", "ssl") == "starttls":
+        s = smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=timeout)
+        try:
+            s.ehlo()
+            s.starttls(context=ctx)
+            s.ehlo()
+        except Exception:
+            try:
+                s.close()
+            except Exception:
+                pass
+            raise
+        return s
+    return smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], context=ctx, timeout=timeout)
+
 
 def config():
     user = os.environ.get("MAIL_USER")
     if not user:
         raise RuntimeError("MAIL_USER is not set")
     imap_host = os.environ.get("IMAP_HOST") or "mail." + user.split("@", 1)[1]
+    imap_port = int(os.environ.get("IMAP_PORT", 993))
+    smtp_port = int(os.environ.get("SMTP_PORT", 465))
     return {
         "user": user,
         "imap_host": imap_host,
-        "imap_port": int(os.environ.get("IMAP_PORT", 993)),
+        "imap_port": imap_port,
+        "imap_tls": _tls_mode(os.environ.get("IMAP_TLS"), imap_port, (143, 1143)),
         "smtp_host": os.environ.get("SMTP_HOST") or imap_host,
-        "smtp_port": int(os.environ.get("SMTP_PORT", 465)),
+        "smtp_port": smtp_port,
+        "smtp_tls": _tls_mode(os.environ.get("SMTP_TLS"), smtp_port, (587, 1025)),
+        "ca_cert": os.environ.get("TLS_CA_CERT") or None,
+        "skip_sent_append": _env_flag("SKIP_SENT_APPEND"),
     }
 
 # ---------------------------------------------------------------- helpers
@@ -258,7 +326,7 @@ class Mailbox:
 
     def imap(self):
         c = self.cfg
-        m = imaplib.IMAP4_SSL(c["imap_host"], c["imap_port"], ssl_context=ssl.create_default_context(), timeout=30)
+        m = open_imap(c, timeout=30)
         m.login(c["user"], read_password(c["user"]))
         return m
 
@@ -434,20 +502,24 @@ class Mailbox:
             raise ValueError("send_email needs an explicit 'to' (create_draft can fill it from the original)")
         read_attachments(attachments)  # fail before connecting
         c = self.cfg
-        m = self.imap()
+        skip_sent = bool(c.get("skip_sent_append"))
+        m = self.imap() if (reply_to_uid or not skip_sent) else None
         try:
             msg = self._compose(m, to, subject, body, cc, reply_to_uid, reply_folder, attachments)
-            with smtplib.SMTP_SSL(c["smtp_host"], c["smtp_port"],
-                                  context=ssl.create_default_context(), timeout=30) as s:
+            with open_smtp(c, timeout=30) as s:
                 s.login(c["user"], read_password(c["user"]))
                 s.send_message(msg)
-            sent = self.special(m, "Sent")
-            # copy to Sent so it shows in Outlook; the mail is already out if this fails
-            typ, _ = m.append(quote(sent), "(\\Seen)", None, msg.as_bytes())
+            copied_to = None
+            if not skip_sent:
+                sent = self.special(m, "Sent")
+                # copy to Sent so it shows in Outlook; the mail is already out if this fails
+                typ, _ = m.append(quote(sent), "(\\Seen)", None, msg.as_bytes())
+                copied_to = sent if typ == "OK" else None
             return {"sent": True, "to": msg["To"], "subject": msg["Subject"],
-                    "attachments": attachment_names(msg), "copied_to": sent if typ == "OK" else None}
+                    "attachments": attachment_names(msg), "copied_to": copied_to}
         finally:
-            m.logout()
+            if m is not None:
+                m.logout()
 
     def _move(self, m, uid, folder, to_folder):
         """UID MOVE (RFC 6851), or COPY + delete when the server lacks it. Returns the new UID if known."""
@@ -611,7 +683,7 @@ def handle(box, req):
     if method == "initialize":
         result = {"protocolVersion": req.get("params", {}).get("protocolVersion", "2025-06-18"),
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "imap-email-mcp", "version": "0.5.0"}}
+                  "serverInfo": {"name": "imap-email-mcp", "version": "0.6.0"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
@@ -648,6 +720,7 @@ def serve():
 SCRIPT = os.path.abspath(__file__)
 USAGE = """Usage:
   python imap_mcp.py setup                 guided setup: test login, save password, add to Claude
+  python imap_mcp.py setup --proton        guided setup pre-filled for Proton Mail Bridge
   python imap_mcp.py set-password EMAIL    save or change the password only
   python imap_mcp.py check EMAIL           test the connection and list the latest messages
   python imap_mcp.py                       run the MCP server (Claude starts it for you)"""
@@ -677,6 +750,22 @@ def server_env(cfg):
         env["IMAP_HOST"] = cfg["imap_host"]
     if cfg["smtp_host"] != cfg["imap_host"]:
         env["SMTP_HOST"] = cfg["smtp_host"]
+    imap_port = cfg.get("imap_port", 993)
+    smtp_port = cfg.get("smtp_port", 465)
+    if imap_port != 993:
+        env["IMAP_PORT"] = str(imap_port)
+    if smtp_port != 465:
+        env["SMTP_PORT"] = str(smtp_port)
+    imap_tls = cfg.get("imap_tls")
+    if imap_tls and imap_tls != _tls_mode(None, imap_port, (143, 1143)):
+        env["IMAP_TLS"] = imap_tls
+    smtp_tls = cfg.get("smtp_tls")
+    if smtp_tls and smtp_tls != _tls_mode(None, smtp_port, (587, 1025)):
+        env["SMTP_TLS"] = smtp_tls
+    if cfg.get("ca_cert"):
+        env["TLS_CA_CERT"] = cfg["ca_cert"]
+    if cfg.get("skip_sent_append"):
+        env["SKIP_SENT_APPEND"] = "1"
     return env
 
 
@@ -706,21 +795,26 @@ def add_to_claude_code(claude, name, cfg):
 
 def test_login(cfg, password):
     """Return None if IMAP and SMTP accept the login, else a plain-language error."""
-    ctx = ssl.create_default_context()
     try:
-        m = imaplib.IMAP4_SSL(cfg["imap_host"], cfg["imap_port"], ssl_context=ctx, timeout=20)
+        m = open_imap(cfg, timeout=20)
         m.login(cfg["user"], password)
         m.logout()
+    except ssl.SSLCertVerificationError as e:
+        return (f"TLS certificate verification failed ({e}). "
+                "For Proton Mail Bridge, export cert.pem and set TLS_CA_CERT.")
     except imaplib.IMAP4.error:
         return "The server rejected the email or password (IMAP)."
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return f"Cannot reach {cfg['imap_host']}:{cfg['imap_port']} ({e}). Check the mail server name."
     try:
-        with smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], context=ctx, timeout=20) as s:
+        with open_smtp(cfg, timeout=20) as s:
             s.login(cfg["user"], password)
+    except ssl.SSLCertVerificationError as e:
+        return (f"SMTP TLS certificate verification failed ({e}). "
+                "For Proton Mail Bridge, export cert.pem and set TLS_CA_CERT.")
     except smtplib.SMTPAuthenticationError:
         return "Reading works, but the server rejected the login for sending (SMTP)."
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return f"Cannot reach {cfg['smtp_host']}:{cfg['smtp_port']} for sending ({e})."
     return None
 
@@ -806,19 +900,41 @@ def prompt_password(prompt):
         echo("\n")
 
 
-def setup():
+def setup(proton=False):
     print("imap-email-mcp setup\n")
     user = ""
     while "@" not in user:
         user = ask("Email address").lower()
     domain = user.split("@", 1)[1]
-    host = ask("Mail server", "mail." + domain)
+    is_proton = proton or domain in PROTON_DOMAINS
+    default_host = "127.0.0.1" if is_proton else "mail." + domain
+    host = ask("Mail server", default_host)
+    is_bridge = is_proton or host in ("127.0.0.1", "localhost")
+    if is_bridge:
+        imap_port = int(ask("IMAP port", str(os.environ.get("IMAP_PORT", 1143))))
+        smtp_port = int(ask("SMTP port", str(os.environ.get("SMTP_PORT", 1025))))
+        imap_tls = _tls_mode(os.environ.get("IMAP_TLS"), imap_port, (143, 1143))
+        smtp_tls = _tls_mode(os.environ.get("SMTP_TLS"), smtp_port, (587, 1025))
+        ca_raw = ask("Path to Proton Bridge cert.pem (leave blank if already trusted)",
+                     os.environ.get("TLS_CA_CERT", "")).strip().strip('"').strip("'")
+        ca_cert = os.path.abspath(os.path.expanduser(ca_raw)) if ca_raw else None
+        skip_sent_append = True
+        pw_prompt = "Bridge password (shown as *, Ctrl+V to paste): "
+    else:
+        imap_port = int(os.environ.get("IMAP_PORT", 993))
+        smtp_port = int(os.environ.get("SMTP_PORT", 465))
+        imap_tls = _tls_mode(os.environ.get("IMAP_TLS"), imap_port, (143, 1143))
+        smtp_tls = _tls_mode(os.environ.get("SMTP_TLS"), smtp_port, (587, 1025))
+        ca_cert = os.environ.get("TLS_CA_CERT") or None
+        skip_sent_append = _env_flag("SKIP_SENT_APPEND")
+        pw_prompt = "Password (shown as *, Ctrl+V to paste): "
     cfg = {"user": user, "imap_host": host, "smtp_host": host,
-           "imap_port": int(os.environ.get("IMAP_PORT", 993)),
-           "smtp_port": int(os.environ.get("SMTP_PORT", 465))}
+           "imap_port": imap_port, "smtp_port": smtp_port,
+           "imap_tls": imap_tls, "smtp_tls": smtp_tls,
+           "ca_cert": ca_cert, "skip_sent_append": skip_sent_append}
 
     for attempt in range(3):
-        password = prompt_password("Password (shown as *, Ctrl+V to paste): ")
+        password = prompt_password(pw_prompt)
         print("Testing the connection...")
         err = test_login(cfg, password)
         if not err:
@@ -826,6 +942,9 @@ def setup():
         print("  " + err)
         if "server name" in err:
             cfg["imap_host"] = cfg["smtp_host"] = ask("Mail server", cfg["imap_host"])
+        elif "TLS_CA_CERT" in err:
+            ca_raw = ask("Path to cert.pem", cfg.get("ca_cert") or "").strip().strip('"').strip("'")
+            cfg["ca_cert"] = os.path.abspath(os.path.expanduser(ca_raw)) if ca_raw else None
     else:
         sys.exit("Setup stopped: could not log in. Nothing was saved.")
     print("  OK: reading (IMAP) and sending (SMTP) both work.")
@@ -858,8 +977,10 @@ def setup():
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args[:1] == ["setup"]:
+    if args == ["setup"]:
         setup()
+    elif args == ["setup", "--proton"]:
+        setup(proton=True)
     elif args[:1] == ["set-password"] and len(args) == 2:
         write_password(args[1], prompt_password(f"Password for {args[1]} (shown as *, Ctrl+V to paste): "))
         print(f"Saved in {STORE_NAME}.")

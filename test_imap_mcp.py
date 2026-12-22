@@ -139,3 +139,88 @@ except KeyboardInterrupt:
     pass
 assert callable(im.read_password) and im.read_password.__code__.co_varnames[0] == "user"
 print("OK password prompt")
+
+# STARTTLS, custom CA cert and Proton Mail Bridge support
+assert im._tls_mode(None, 993, (143, 1143)) == "ssl"
+assert im._tls_mode(None, 1143, (143, 1143)) == "starttls"
+assert im._tls_mode(None, 143, (143, 1143)) == "starttls"
+assert im._tls_mode(None, 465, (587, 1025)) == "ssl"
+assert im._tls_mode(None, 1025, (587, 1025)) == "starttls"
+assert im._tls_mode(None, 587, (587, 1025)) == "starttls"
+assert im._tls_mode("ssl", 1143, (143, 1143)) == "ssl"
+assert im._tls_mode("STARTTLS", 993, (143, 1143)) == "starttls"
+try:
+    im._tls_mode("none", 1143, (143, 1143))
+    raise SystemExit("invalid TLS mode accepted")
+except ValueError:
+    pass
+
+try:
+    im.ssl_context({"ca_cert": os.path.join(tmp, "does-not-exist.pem")})
+    raise SystemExit("missing TLS_CA_CERT accepted")
+except ValueError:
+    pass
+
+proton_cfg = {
+    "user": "you@proton.me", "imap_host": "127.0.0.1", "smtp_host": "127.0.0.1",
+    "imap_port": 1143, "smtp_port": 1025, "imap_tls": "starttls", "smtp_tls": "starttls",
+    "ca_cert": "C:/bridge/cert.pem", "skip_sent_append": True,
+}
+penv = im.server_env(proton_cfg)
+assert penv == {
+    "MAIL_USER": "you@proton.me", "IMAP_HOST": "127.0.0.1",
+    "IMAP_PORT": "1143", "SMTP_PORT": "1025",
+    "TLS_CA_CERT": "C:/bridge/cert.pem", "SKIP_SENT_APPEND": "1",
+}, penv
+# explicit override of default TLS mode for port is preserved in server_env
+assert im.server_env({**proton_cfg, "imap_tls": "ssl"})["IMAP_TLS"] == "ssl"
+
+# open_imap / open_smtp dispatch (STARTTLS vs implicit SSL)
+events = []
+class FakeIMAP:
+    def __init__(self, host, port, timeout=None): events.append(("imap4", host, port))
+    def starttls(self, ssl_context=None): events.append(("imap_starttls", ssl_context is not None))
+class FakeIMAPSSL:
+    def __init__(self, host, port, ssl_context=None, timeout=None): events.append(("imap4_ssl", host, port))
+class FakeSMTP:
+    def __init__(self, host, port, timeout=None): events.append(("smtp", host, port))
+    def ehlo(self): events.append(("ehlo",))
+    def starttls(self, context=None): events.append(("smtp_starttls", context is not None))
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def login(self, u, p): events.append(("smtp_login", u))
+    def send_message(self, msg): events.append(("smtp_send", msg["To"]))
+class FakeSMTPSSL:
+    def __init__(self, host, port, context=None, timeout=None): events.append(("smtp_ssl", host, port))
+
+orig_imap4, orig_imap4_ssl = im.imaplib.IMAP4, im.imaplib.IMAP4_SSL
+orig_smtp, orig_smtp_ssl = im.smtplib.SMTP, im.smtplib.SMTP_SSL
+orig_read_pw = im.read_password
+try:
+    im.imaplib.IMAP4, im.imaplib.IMAP4_SSL = FakeIMAP, FakeIMAPSSL
+    im.smtplib.SMTP, im.smtplib.SMTP_SSL = FakeSMTP, FakeSMTPSSL
+    im.read_password = lambda u: "bridge-pw"
+    im.open_imap({"imap_host": "127.0.0.1", "imap_port": 1143, "imap_tls": "starttls"})
+    im.open_imap({"imap_host": "mail.x.com", "imap_port": 993, "imap_tls": "ssl"})
+    im.open_smtp({"smtp_host": "127.0.0.1", "smtp_port": 1025, "smtp_tls": "starttls"})
+    im.open_smtp({"smtp_host": "mail.x.com", "smtp_port": 465, "smtp_tls": "ssl"})
+    assert events == [
+        ("imap4", "127.0.0.1", 1143), ("imap_starttls", True),
+        ("imap4_ssl", "mail.x.com", 993),
+        ("smtp", "127.0.0.1", 1025), ("ehlo",), ("smtp_starttls", True), ("ehlo",),
+        ("smtp_ssl", "mail.x.com", 465),
+    ], events
+    # skip_sent_append skips IMAP completely when not replying
+    events.clear()
+    box_p = im.Mailbox({
+        "user": "you@proton.me", "imap_host": "127.0.0.1", "imap_port": 1143, "imap_tls": "starttls",
+        "smtp_host": "127.0.0.1", "smtp_port": 1025, "smtp_tls": "starttls", "skip_sent_append": True,
+    })
+    res = box_p.send(to="dest@example.com", subject="Hi", body="Test")
+    assert res["sent"] is True and res["copied_to"] is None
+    assert not any(e[0].startswith("imap") for e in events), events
+finally:
+    im.imaplib.IMAP4, im.imaplib.IMAP4_SSL = orig_imap4, orig_imap4_ssl
+    im.smtplib.SMTP, im.smtplib.SMTP_SSL = orig_smtp, orig_smtp_ssl
+    im.read_password = orig_read_pw
+print("OK proton / starttls")

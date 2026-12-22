@@ -1,6 +1,6 @@
 # imap-email-mcp
 
-An email MCP server for **any IMAP/SMTP mailbox**: let Claude read, search, draft, send and organise email from your hosting account — SiteGround, cPanel, Plesk, DirectAdmin, Dovecot and most hosting providers. Tested on SiteGround.
+An email MCP server for **any IMAP/SMTP mailbox**: let Claude read, search, draft, send and organise email from your hosting account — SiteGround, cPanel, Plesk, DirectAdmin, Dovecot, **Proton Mail Bridge** and most IMAP/SMTP providers. Tested on SiteGround.
 
 It is an [MCP](https://modelcontextprotocol.io) server for **Claude Desktop**, **Claude Code** and any other MCP client.
 
@@ -23,14 +23,15 @@ Claude: (searches your inbox, reads the messages, saves a reply in your Drafts f
 1. [Quick start](#quick-start)
 2. [Before you start](#before-you-start)
 3. [Guided setup, step by step](#guided-setup-step-by-step)
-4. [Manual setup](#manual-setup)
-5. [Using it](#using-it)
-6. [Several mailboxes](#several-mailboxes)
-7. [Change or remove the password](#change-or-remove-the-password)
-8. [Troubleshooting](#troubleshooting)
-9. [Security](#security)
-10. [Reference](#reference)
-11. [Uninstall](#uninstall)
+4. [Proton Mail Bridge](#proton-mail-bridge)
+5. [Manual setup](#manual-setup)
+6. [Using it](#using-it)
+7. [Several mailboxes](#several-mailboxes)
+8. [Change or remove the password](#change-or-remove-the-password)
+9. [Troubleshooting](#troubleshooting)
+10. [Security](#security)
+11. [Reference](#reference)
+12. [Uninstall](#uninstall)
 
 ---
 
@@ -120,6 +121,26 @@ Check the connection at any time:
 ```bash
 python imap_mcp.py check you@yourdomain.com
 ```
+
+---
+
+## Proton Mail Bridge
+
+Works with **Proton Mail** (paid plans) through [Proton Mail Bridge](https://proton.me/mail/bridge) running locally.
+
+1. Open **Proton Mail Bridge** and sign in.
+2. Go to **Settings → Advanced settings → Export TLS certificates** and save `cert.pem` somewhere permanent (for example `C:/Users/you/.config/proton-bridge/cert.pem`).
+3. Run the guided setup:
+
+```bash
+python imap_mcp.py setup --proton
+```
+
+(If your address ends in `@proton.me`, `@protonmail.com`, `@protonmail.ch` or `@pm.me`, plain `python imap_mcp.py setup` detects it automatically.)
+
+4. When prompted, enter the **Bridge password** shown inside Proton Mail Bridge (not your Proton login password) and the path to `cert.pem`.
+
+The setup pre-fills `127.0.0.1`, ports `1143` (IMAP STARTTLS) and `1025` (SMTP STARTTLS), sets `TLS_CA_CERT` so TLS verification stays strict against Bridge's local certificate, and enables `SKIP_SENT_APPEND=1` so sent messages are not duplicated in *Sent*.
 
 ---
 
@@ -230,7 +251,8 @@ python imap_mcp.py set-password you@yourdomain.com
 | Claude Desktop does not show the tools | Quit it completely (tray / menu bar → Quit), then open it again. Check the log: `%APPDATA%\Claude\logs\mcp-server-<name>.log` on Windows, `~/Library/Logs/Claude/` on macOS. |
 | `'python' is not recognized` / `spawn python ENOENT` | Put the full path to Python in `command`. The guided setup already does this. |
 | Folder not found | Ask Claude to list the folders first. SiteGround names them `INBOX.Sent`, `INBOX.Drafts`… |
-| Different ports | Set `IMAP_PORT` / `SMTP_PORT` in `env` (see [Reference](#reference)). Only implicit TLS (993/465-style) is supported. |
+| Different ports / STARTTLS | Set `IMAP_PORT` / `SMTP_PORT` in `env` (see [Reference](#reference)). Ports `143`/`1143` and `587`/`1025` default to STARTTLS; override with `IMAP_TLS` / `SMTP_TLS` (`ssl` or `starttls`). |
+| `TLS certificate verification failed` | For local bridges with self-signed certs (such as Proton Mail Bridge), export `cert.pem` and set `TLS_CA_CERT` to its path. |
 
 ---
 
@@ -274,16 +296,21 @@ The Drafts, Sent, Junk and Trash folders are found automatically: first by their
 | Variable | Default | Meaning |
 |---|---|---|
 | `MAIL_USER` | (required) | Full email address. |
-| `IMAP_HOST` | `mail.<domain of MAIL_USER>` | Incoming server. |
-| `IMAP_PORT` | `993` | Implicit TLS. |
+| `IMAP_HOST` | `mail.<domain of MAIL_USER>` | Incoming server (use `127.0.0.1` for Proton Mail Bridge). |
+| `IMAP_PORT` | `993` | Incoming port (`1143` for Proton Mail Bridge). |
+| `IMAP_TLS` | `starttls` on `143`/`1143`, else `ssl` | `ssl` (implicit TLS) or `starttls`. |
 | `SMTP_HOST` | same as `IMAP_HOST` | Outgoing server. |
-| `SMTP_PORT` | `465` | Implicit TLS. |
+| `SMTP_PORT` | `465` | Outgoing port (`1025` for Proton Mail Bridge). |
+| `SMTP_TLS` | `starttls` on `587`/`1025`, else `ssl` | `ssl` (implicit TLS) or `starttls`. |
+| `TLS_CA_CERT` | (none) | Path to a custom CA / self-signed PEM certificate (e.g. Proton Bridge `cert.pem`). |
+| `SKIP_SENT_APPEND` | `0` | Set to `1` to skip copying sent mail to *Sent* via IMAP (Proton Bridge already saves it). |
 | `MAIL_PASSWORD` | (none) | Optional. Overrides the secure store. |
 
 ### Commands
 
 ```
 python imap_mcp.py setup                 guided setup
+python imap_mcp.py setup --proton        guided setup pre-filled for Proton Mail Bridge
 python imap_mcp.py set-password EMAIL    save or change the password
 python imap_mcp.py check EMAIL           test the connection, list folders and latest messages
 python imap_mcp.py                       run the MCP server (Claude starts it)
