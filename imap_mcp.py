@@ -401,11 +401,17 @@ class Mailbox:
         typ, data = m.uid("FETCH", b",".join(uids).decode(),
                           "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])")
         rows = {}
-        for part in data:
+        for i, part in enumerate(data):
             if not isinstance(part, tuple):
                 continue
             meta = part[0].decode()
-            uid = re.search(r"UID (\d+)", meta).group(1)
+            # Some servers (Proton Mail Bridge) send the UID after the literal, in the next item
+            if i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                meta += data[i + 1].decode()
+            found = re.search(r"\bUID (\d+)", meta)
+            if not found:
+                continue
+            uid = found.group(1)
             hdr = email.message_from_bytes(part[1])
             rows[uid] = {
                 "uid": int(uid),
@@ -683,7 +689,7 @@ def handle(box, req):
     if method == "initialize":
         result = {"protocolVersion": req.get("params", {}).get("protocolVersion", "2025-06-18"),
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "imap-email-mcp", "version": "0.6.0"}}
+                  "serverInfo": {"name": "imap-email-mcp", "version": "0.6.1"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

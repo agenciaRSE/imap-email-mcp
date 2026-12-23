@@ -224,3 +224,21 @@ finally:
     im.smtplib.SMTP, im.smtplib.SMTP_SSL = orig_smtp, orig_smtp_ssl
     im.read_password = orig_read_pw
 print("OK proton / starttls")
+
+# search: the UID and flags can come before or after the header literal (Proton Mail Bridge sends them after)
+class FakeSearch:
+    def __init__(self, fetched): self.fetched = fetched
+    def select(self, folder, readonly=True): return "OK", [b"2"]
+    def uid(self, cmd, *args): return "OK", [b"7 9"] if cmd == "SEARCH" else self.fetched
+hdr7, hdr9 = b"From: a@x.com\r\nSubject: Siete\r\n\r\n", b"From: b@x.com\r\nSubject: Nueve\r\n\r\n"
+for fetched in (
+    [(b"1 (UID 7 FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM)] {39}", hdr7), b")",
+     (b"2 (UID 9 FLAGS () BODY[HEADER.FIELDS (FROM)] {39}", hdr9), b")"],
+    [(b"1 (FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM)] {39}", hdr7), b" UID 7)",
+     (b"2 (FLAGS () BODY[HEADER.FIELDS (FROM)] {39}", hdr9), b" UID 9)"],
+    [(b"1 (BODY[HEADER.FIELDS (FROM)] {39}", hdr7), b" FLAGS (\\Seen) UID 7)",
+     (b"2 (BODY[HEADER.FIELDS (FROM)] {39}", hdr9), b" FLAGS () UID 9)"],
+):
+    rows = im.Mailbox({})._search_one(FakeSearch(fetched), "INBOX", [], None, 20)
+    assert [(r["uid"], r["subject"], r["unread"]) for r in rows] == [(9, "Nueve", True), (7, "Siete", False)], rows
+print("OK search")
