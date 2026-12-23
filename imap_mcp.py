@@ -319,6 +319,24 @@ def attachment_names(msg):
 # ---------------------------------------------------------------- mailbox
 
 
+def encoded_text_criteria(text):
+    """Extra SEARCH terms for text with accents, to put before the final TEXT literal.
+
+    Proton Mail Bridge searches the raw message, where "ó" is written "=C3=B3" (quoted-printable),
+    so the plain text never matches. Servers ignore ASCII case but not that of the encoded letters,
+    hence the lower and upper case forms. A word split by a quoted-printable line break is not found.
+    """
+    if text.isascii():
+        return []
+    def qp(s):
+        return "".join(c if " " <= c <= "~" and c != "=" else "".join(f"={b:02X}" for b in c.encode("utf-8"))
+                       for c in s)
+    crit = []
+    for form in dict.fromkeys((qp(text), qp(text.lower()), qp(text.upper()))):
+        crit += ["OR", "TEXT", quote(form)]
+    return crit
+
+
 class Mailbox:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -392,7 +410,7 @@ class Mailbox:
         self.select(m, folder)
         if text:
             m.literal = text.encode("utf-8")  # literal: safe for any characters
-            typ, data = m.uid("SEARCH", "CHARSET", "UTF-8", *crit, "TEXT")
+            typ, data = m.uid("SEARCH", "CHARSET", "UTF-8", *crit, *encoded_text_criteria(text), "TEXT")
         else:
             typ, data = m.uid("SEARCH", *(crit or ["ALL"]))
         uids = (data[0] or b"").split()[-limit:][::-1] if typ == "OK" else []
@@ -689,7 +707,7 @@ def handle(box, req):
     if method == "initialize":
         result = {"protocolVersion": req.get("params", {}).get("protocolVersion", "2025-06-18"),
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "imap-email-mcp", "version": "0.6.1"}}
+                  "serverInfo": {"name": "imap-email-mcp", "version": "0.6.2"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

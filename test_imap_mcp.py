@@ -242,3 +242,17 @@ for fetched in (
     rows = im.Mailbox({})._search_one(FakeSearch(fetched), "INBOX", [], None, 20)
     assert [(r["uid"], r["subject"], r["unread"]) for r in rows] == [(9, "Nueve", True), (7, "Siete", False)], rows
 print("OK search")
+
+# text with accents also searches its quoted-printable form (Proton Mail Bridge does not decode messages)
+assert im.encoded_text_criteria("factura") == []
+assert im.encoded_text_criteria("ó") == ["OR", "TEXT", '"=C3=B3"', "OR", "TEXT", '"=C3=93"']
+assert im.encoded_text_criteria('ñ="\r\n')[2] == '"=C3=B1=3D\\"=0D=0A"'
+class FakeText(FakeSearch):
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH": self.args, self.sent = args, self.literal
+        return super().uid(cmd, *args)
+for text, extra in (("factura", ()), ("ó", ("OR", "TEXT", '"=C3=B3"', "OR", "TEXT", '"=C3=93"'))):
+    ft = FakeText(fetched)
+    im.Mailbox({})._search_one(ft, "INBOX", ["UNSEEN"], text, 20)
+    assert ft.args == ("CHARSET", "UTF-8", "UNSEEN", *extra, "TEXT") and ft.sent == text.encode("utf-8"), ft.args
+print("OK search with accents")
